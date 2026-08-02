@@ -15,6 +15,7 @@ from google import genai
 import yt_dlp
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from groq import Groq
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from faster_whisper import WhisperModel
@@ -39,6 +40,8 @@ UPLOADED_SOURCES: dict[str, str] = {}
 WHISPER_MODEL: WhisperModel | None = None
 GEMINI_API_KEY: str | None = None
 GEMINI_CLIENT: genai.Client | None = None
+GROQ_API_KEY: str | None = None
+GROQ_CLIENT: Groq | None = None
 
 # A small thread pool so /process returns immediately and work continues in the background.
 THREAD_POOL = ThreadPoolExecutor(max_workers=4)
@@ -118,7 +121,7 @@ app.mount("/outputs", StaticFiles(directory=OUTPUTS_DIR), name="outputs")
 @app.on_event("startup")
 def startup_event() -> None:
     """Load environment configuration and the Whisper transcription model once at startup."""
-    global WHISPER_MODEL, GEMINI_API_KEY, GEMINI_CLIENT
+    global WHISPER_MODEL, GEMINI_API_KEY, GEMINI_CLIENT, GROQ_API_KEY, GROQ_CLIENT
 
     load_dotenv()
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -127,6 +130,13 @@ def startup_event() -> None:
         masked_key = f"{GEMINI_API_KEY[:4]}...{GEMINI_API_KEY[-4:]}"
         GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY)
     print(f"GEMINI_API_KEY loaded: {GEMINI_API_KEY is not None}, masked={masked_key}")
+
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+    masked_groq_key = "NONE"
+    if GROQ_API_KEY:
+        masked_groq_key = f"{GROQ_API_KEY[:4]}...{GROQ_API_KEY[-4:]}"
+        GROQ_CLIENT = Groq(api_key=GROQ_API_KEY)
+    print(f"GROQ_API_KEY loaded: {GROQ_API_KEY is not None}, masked={masked_groq_key}")
 
     if WHISPER_MODEL is None:
         WHISPER_MODEL = WhisperModel("small", device="cpu", compute_type="int8")
@@ -384,6 +394,29 @@ def _request_gemini_suggestions(transcript_segments: list[dict[str, Any]]) -> li
                 print(f"[Gemini] Gemini suggestion request failed with model {model_name}: {exc}")
                 traceback.print_exc()
                 raise RuntimeError(f"Gemini suggestion request failed (tried {', '.join(models_to_try)}): {exc}") from exc
+
+
+def _request_groq_suggestions(transcript_segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Request clip suggestions from Groq using the same prompt and parser contract as Gemini."""
+    if not GROQ_CLIENT:
+        raise RuntimeError("Groq client is not configured")
+
+    prompt = _build_gemini_clip_prompt(transcript_segments)
+
+    response = GROQ_CLIENT.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.2,
+        response_format={"type": "json_object"},
+    )
+
+    response_text = response.choices[0].message.content
+    if response_text is None or not response_text.strip():
+        raise RuntimeError("Groq returned an empty response text")
+
+    return _parse_gemini_suggestions(response_text)
 
 
 def _generate_subtitles_for_clip(clip_path: str, captions_path: Path) -> None:
