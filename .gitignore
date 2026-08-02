@@ -1,0 +1,5 @@
+.env
+pycache/
+*.pyc
+outputs/
+temp_downloads/
