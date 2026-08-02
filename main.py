@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -41,10 +42,15 @@ WHISPER_MODEL: WhisperModel | None = None
 GEMINI_API_KEY: str | None = None
 GEMINI_CLIENT: genai.Client | None = None
 GROQ_API_KEY: str | None = None
+GROQ_MODEL: str = "llama-3.3-70b-versatile"
 GROQ_CLIENT: Groq | None = None
 
 # A small thread pool so /process returns immediately and work continues in the background.
 THREAD_POOL = ThreadPoolExecutor(max_workers=4)
+
+
+class GeminiRetryableError(RuntimeError):
+    """Raised when Gemini exhausted retryable failures and provider fallback is allowed."""
 
 # -----------------------------------------------------------------------------
 # API models
@@ -121,7 +127,7 @@ app.mount("/outputs", StaticFiles(directory=OUTPUTS_DIR), name="outputs")
 @app.on_event("startup")
 def startup_event() -> None:
     """Load environment configuration and the Whisper transcription model once at startup."""
-    global WHISPER_MODEL, GEMINI_API_KEY, GEMINI_CLIENT, GROQ_API_KEY, GROQ_CLIENT
+    global WHISPER_MODEL, GEMINI_API_KEY, GEMINI_CLIENT, GROQ_API_KEY, GROQ_MODEL, GROQ_CLIENT
 
     load_dotenv()
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -132,6 +138,7 @@ def startup_event() -> None:
     print(f"GEMINI_API_KEY loaded: {GEMINI_API_KEY is not None}, masked={masked_key}")
 
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+    GROQ_MODEL = os.getenv("GROQ_MODEL", GROQ_MODEL)
     masked_groq_key = "NONE"
     if GROQ_API_KEY:
         masked_groq_key = f"{GROQ_API_KEY[:4]}...{GROQ_API_KEY[-4:]}"
@@ -345,55 +352,103 @@ def _parse_gemini_suggestions(response_text: str) -> list[dict[str, Any]]:
     return normalized_suggestions
 
 
+def _extract_status_code(exc: Exception) -> int | None:
+    for attr in ("status_code", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+
+    match = re.search(r"\b([1-5][0-9]{2})\b", str(exc))
+    if match:
+        return int(match.group(1))
+
+    return None
+
+
+def _is_gemini_retryable_error(exc: Exception) -> bool:
+    status_code = _extract_status_code(exc)
+    if status_code in {429, 503}:
+        return True
+    if status_code in {400, 401, 403}:
+        return False
+
+    error_text = str(exc).lower()
+    transient_markers = (
+        "timeout",
+        "timed out",
+        "temporarily unavailable",
+        "connection reset",
+        "connection aborted",
+        "connection error",
+        "network",
+    )
+    return any(marker in error_text for marker in transient_markers)
+
+
 def _request_gemini_suggestions(transcript_segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not GEMINI_CLIENT:
         raise RuntimeError("Gemini client is not configured")
 
     prompt = _build_gemini_clip_prompt(transcript_segments)
 
-    # Try models in order: primary, then fallback
     models_to_try = ["gemini-2.5-flash", "gemini-flash-latest"]
-    model_used = None
+    max_attempts = 3
+    last_exc: Exception | None = None
 
-    for model_name in models_to_try:
-        try:
-            print(f"[Gemini] Attempting model: {model_name}")
-            print(f"[Gemini] Sending suggestion prompt. Transcript segments: {len(transcript_segments)}")
-            response = GEMINI_CLIENT.models.generate_content(
-                model=model_name,
-                contents=prompt,
-            )
-            print(f"[Gemini] Successfully used model: {model_name}")
-            model_used = model_name
-            print("Gemini response object:", type(response), response)
+    for model_index, model_name in enumerate(models_to_try):
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(f"[Gemini] Attempting model: {model_name} (attempt {attempt}/{max_attempts})")
+                print(f"[Gemini] Sending suggestion prompt. Transcript segments: {len(transcript_segments)}")
+                response = GEMINI_CLIENT.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                print(f"[Gemini] Successfully used model: {model_name}")
+                print(f"[suggestions] Provider handled request: Gemini ({model_name})")
+                print("Gemini response object:", type(response), response)
 
-            response_text = getattr(response, "text", None)
-            if not response_text and getattr(response, "candidates", None):
-                first_candidate = response.candidates[0]
-                if getattr(first_candidate, "content", None) and getattr(first_candidate.content, "parts", None):
-                    response_text = getattr(first_candidate.content.parts[0], "text", None)
+                response_text = getattr(response, "text", None)
+                if not response_text and getattr(response, "candidates", None):
+                    first_candidate = response.candidates[0]
+                    if getattr(first_candidate, "content", None) and getattr(first_candidate.content, "parts", None):
+                        response_text = getattr(first_candidate.content.parts[0], "text", None)
 
-            print("Gemini response.text:", repr(response_text))
-            if response is None:
-                raise RuntimeError("Gemini returned no response object")
-            if response_text is None:
-                raise RuntimeError("Gemini returned a response object with no text")
-            if not response_text.strip():
-                raise RuntimeError("Gemini returned an empty response text")
-            print("Raw Gemini response text before parsing:", response_text)
-            return _parse_gemini_suggestions(response_text)
-        except Exception as exc:
-            # Check if this is a 404/NOT_FOUND error
-            error_str = str(exc).lower()
-            is_not_found = "404" in error_str or "not_found" in error_str or "not found" in error_str
-            
-            if is_not_found and model_name != models_to_try[-1]:
-                print(f"[Gemini] Model {model_name} not found (404). Retrying with next model...")
-                continue
-            else:
-                print(f"[Gemini] Gemini suggestion request failed with model {model_name}: {exc}")
-                traceback.print_exc()
-                raise RuntimeError(f"Gemini suggestion request failed (tried {', '.join(models_to_try)}): {exc}") from exc
+                print("Gemini response.text:", repr(response_text))
+                if response is None:
+                    raise RuntimeError("Gemini returned no response object")
+                if response_text is None:
+                    raise RuntimeError("Gemini returned a response object with no text")
+                if not response_text.strip():
+                    raise RuntimeError("Gemini returned an empty response text")
+                print("Raw Gemini response text before parsing:", response_text)
+                return _parse_gemini_suggestions(response_text)
+            except Exception as exc:
+                last_exc = exc
+                status_code = _extract_status_code(exc)
+                has_next_model = model_index < len(models_to_try) - 1
+                is_retryable = _is_gemini_retryable_error(exc)
+
+                if status_code == 404 and has_next_model:
+                    print(f"[Gemini] Model {model_name} not found (404). Retrying with next model...")
+                    break
+
+                if not is_retryable or attempt == max_attempts:
+                    print(f"[Gemini] Gemini suggestion request failed with model {model_name}: {exc}")
+                    traceback.print_exc()
+                    error_message = f"Gemini suggestion request failed with {model_name}: {exc}"
+                    if is_retryable:
+                        if has_next_model:
+                            print(f"[Gemini] Exhausted transient retries for {model_name}. Retrying with next model...")
+                            break
+                        raise GeminiRetryableError(error_message) from exc
+                    raise RuntimeError(error_message) from exc
+
+                delay_seconds = 2 ** (attempt - 1)
+                print(f"[Gemini] Transient error from {model_name}; retrying in {delay_seconds}s: {exc}")
+                time.sleep(delay_seconds)
+
+    raise GeminiRetryableError(f"Gemini fallback exhausted after trying {', '.join(models_to_try)}: {last_exc}")
 
 
 def _request_groq_suggestions(transcript_segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -404,19 +459,29 @@ def _request_groq_suggestions(transcript_segments: list[dict[str, Any]]) -> list
     prompt = _build_gemini_clip_prompt(transcript_segments)
 
     response = GROQ_CLIENT.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL,
         messages=[
             {"role": "user", "content": prompt},
         ],
         temperature=0.2,
-        response_format={"type": "json_object"},
     )
 
     response_text = response.choices[0].message.content
     if response_text is None or not response_text.strip():
         raise RuntimeError("Groq returned an empty response text")
 
+    print(f"[suggestions] Provider handled request: Groq ({GROQ_MODEL})")
     return _parse_gemini_suggestions(response_text)
+
+
+def _request_clip_suggestions(transcript_segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        return _request_gemini_suggestions(transcript_segments)
+    except GeminiRetryableError as exc:
+        if not GROQ_CLIENT:
+            raise RuntimeError("Gemini fallback exhausted and Groq is unavailable: GROQ_API_KEY is not configured") from exc
+        print(f"[suggestions] Gemini retries exhausted; falling back to Groq: {exc}")
+        return _request_groq_suggestions(transcript_segments)
 
 
 def _generate_subtitles_for_clip(clip_path: str, captions_path: Path) -> None:
@@ -593,8 +658,8 @@ def suggest_clips_job(job_id: str, payload: SuggestClipsRequest) -> None:
         print(f"[suggest_clips_job] Transcription complete. Segments returned: {len(transcript_segments) if transcript_segments else 0}")
         print(f"[suggest_clips_job] Type of transcript_segments: {type(transcript_segments)}")
 
-        print("[suggest_clips_job] Calling Gemini...")
-        suggestions = _request_gemini_suggestions(transcript_segments)
+        print("[suggest_clips_job] Requesting clip suggestions...")
+        suggestions = _request_clip_suggestions(transcript_segments)
         _update_status(job_id, "completed", suggestions=suggestions)
 
     except Exception as exc:
