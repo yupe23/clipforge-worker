@@ -42,7 +42,7 @@ WHISPER_MODEL: WhisperModel | None = None
 GEMINI_API_KEY: str | None = None
 GEMINI_CLIENT: genai.Client | None = None
 GROQ_API_KEY: str | None = None
-GROQ_MODEL: str = "llama-3.3-70b-versatile"
+GROQ_MODEL: str = "openai/gpt-oss-120b"
 GROQ_CLIENT: Groq | None = None
 
 # A small thread pool so /process returns immediately and work continues in the background.
@@ -391,7 +391,7 @@ def _request_gemini_suggestions(transcript_segments: list[dict[str, Any]]) -> li
 
     prompt = _build_gemini_clip_prompt(transcript_segments)
 
-    models_to_try = ["gemini-2.5-flash", "gemini-flash-latest"]
+    models_to_try = ["gemini-3.6-flash", "gemini-flash-latest"]
     max_attempts = 3
     last_exc: Exception | None = None
 
